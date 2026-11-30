@@ -194,12 +194,30 @@ def show(state, why):
         return UNKNOWN
     stamped = parse_iso(state.get("updatedAt"))
     age = "unknown age" if stamped is None else f"{int(time.time() - stamped)}s ago"
-    resolved = "" if state.get("activeResolved") else "   (active account unidentified)"
+    has_fleet_state = "fleetResolved" in state
+    fleet_resolved = has_fleet_state and state["fleetResolved"]
+    fleet_mismatch = fleet_resolved and state.get("fleetMismatch")
+    active_key = "isFleetActive" if has_fleet_state else "isActive"
+    resolved = "" if has_fleet_state or state.get("activeResolved") else "   (active account unidentified)"
+    rows = state.get("accounts") or []
     print(f"updated {age}{resolved}")
-    for row in state.get("accounts") or []:
+    if fleet_mismatch:
+        mac = next((row for row in rows if row.get("isMacLogin")), {})
+        fleet = next((row for row in rows if row.get("isFleetActive")), {})
+        mac_name = mac.get("nickname") or mac.get("label") or "?"
+        fleet_name = fleet.get("nickname") or fleet.get("label") or "?"
+        print(f"!! Mac login: {mac_name} / fleet box: {fleet_name}")
+    elif has_fleet_state and not fleet_resolved:
+        reason = state.get("fleetUnknownReason") or "unreachable"
+        print(f"fleet account unknown ({reason})")
+    for row in rows:
         head = row.get("headroom")
         head = " —" if head is None else f"{float(head):3.0f}"
-        mark = "*" if row.get("isActive") else " "
+        mark = " "
+        if (not has_fleet_state or fleet_resolved) and row.get(active_key):
+            mark = "*"
+        elif fleet_mismatch and row.get("isMacLogin"):
+            mark = "m"
         stale = "  stale" if row.get("isStale") else ""
         print(f" {mark} {str(row.get('nickname',''))[:12]:<12} {row.get('label','?')}  "
               f"headroom {head}  5h {fmt_pct(row,'fiveHour')}  "

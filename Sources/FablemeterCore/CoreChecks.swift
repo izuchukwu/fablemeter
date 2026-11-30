@@ -5,9 +5,8 @@ import FoundationNetworking
 
 /// The core's own pure checks, run by the menu bar app's `--selftest` and by
 /// `fablemeter-server selftest` alike, so the server's logic is proven on the
-/// machine it runs on and not only on the Mac that built it. No network beyond
-/// one loopback round trip through the HTTP seam, no Keychain, no clock but the
-/// one passed in.
+/// machine it runs on and not only on the Mac that built it. The network check
+/// uses loopback, and the fleet check uses Python and temporary files.
 enum CoreChecks {
     typealias Check = (_ name: String, _ ok: Bool, _ detail: String) -> Void
 
@@ -17,6 +16,8 @@ enum CoreChecks {
         roles(check)
         replay(check)
         followerState(check)
+        fleetActive(check)
+        followerFleetState(check)
         startup(check)
         wire(check)
         slackConfig(check)
@@ -265,6 +266,173 @@ enum CoreChecks {
         check("ledger: nothing older than a day travels", ledger.recent(now: now.addingTimeInterval(25 * 3600)).isEmpty, "")
         let round = ServerWarning.decode([fresh.json])
         check("ledger: warnings round-trip through the wire", round == [fresh], "\(round)")
+    }
+
+    // MARK: Fleet active account
+
+    static func fleetActive(_ check: Check) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fablemeter-fleet-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let iconicToken = "obviously-fake-fleet-token"
+        let otherToken = "obviously-fake-unmatched-token"
+        let forbidden = [
+            iconicToken, otherToken,
+            "6f4b14c32b39c915a58ab774f39205f15ea597e15c337c03fb4e27dac0d8ed5f",
+            "bd33d471595056f67d11a7db2d851ea42c83606a160379f908d7603ef9bcffc8",
+        ]
+        let iconic = Account(email: "iconic@example.test", nickname: "Iconic", label: "I", refreshToken: iconicToken)
+        let charm = Account(email: "charm@example.test", nickname: "Charm", label: "C", refreshToken: otherToken)
+        let accounts = [iconic, charm]
+        let script = dir.appendingPathComponent("probe.py")
+        let env = URL(fileURLWithPath: "/usr/bin/env")
+        var environment = ProcessInfo.processInfo.environment
+        environment["FLEET_SECRETS_DIR"] = dir.path
+        let log = Locked<[String]>(initialState: [])
+
+        func excludesSecrets(_ value: String) -> Bool {
+            forbidden.allSatisfy { !value.contains($0) }
+        }
+
+        func tokenFile(_ name: String, _ token: String) throws {
+            try "CLAUDE_CODE_OAUTH_TOKEN=\(token)\n".write(
+                to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8
+            )
+        }
+
+        func probe() throws -> FleetActive.Probe? {
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = env
+            process.arguments = ["python3", script.path]
+            process.environment = environment
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let stdout = String(decoding: data, as: UTF8.self)
+            check("fleet probe: stdout is one line with no fixture token or digest",
+                  process.terminationStatus == 0 && stdout.split(separator: "\n").count == 1
+                  && excludesSecrets(stdout), "")
+            return FleetActive.parse(data)
+        }
+
+        func body(_ fleet: FleetResult, mac: UUID?) -> [String: Any] {
+            LocalState.body(accounts: accounts, states: [:], fableFirst: true, activeID: mac, fleet: fleet)
+        }
+
+        func marked(_ key: String, in body: [String: Any]) -> [String] {
+            ((body["accounts"] as? [[String: Any]]) ?? []).filter { ($0[key] as? Bool) == true }
+                .compactMap { $0["nickname"] as? String }
+        }
+
+        func verifyUnknown(_ result: FleetResult, _ reason: FleetUnknownReason) {
+            let state = body(result, mac: iconic.id)
+            check("fleet state: \(reason.rawValue) has no fleet marker and retains the Mac identity",
+                  result == .unknown(reason: reason) && (state["fleetResolved"] as? Bool) == false
+                  && (state["fleetUnknownReason"] as? String) == reason.rawValue
+                  && (state["fleetMismatch"] as? Bool) == false && marked("isFleetActive", in: state).isEmpty
+                  && (state["activeResolved"] as? Bool) == true
+                  && marked("isMacLogin", in: state) == ["Iconic"] && marked("isActive", in: state) == ["Iconic"], "")
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FleetActive.probeScript.write(to: script, atomically: true, encoding: .utf8)
+            try tokenFile("claude-fleet-oauth-token.env.iconic", iconicToken)
+            try tokenFile("claude-fleet-oauth-token-iconic.env", iconicToken)
+            try tokenFile("claude-fleet-oauth-token.env.bak123", iconicToken)
+            try tokenFile("claude-fleet-oauth-token.env.charm-wrong", iconicToken)
+            try tokenFile("claude-fleet-oauth-token-charm-wrong.env", iconicToken)
+            verifyUnknown(FleetActive.resolve(try probe(), accounts: accounts), .noTokenFile)
+
+            try tokenFile("claude-fleet-oauth-token.env", otherToken)
+            verifyUnknown(FleetActive.resolve(try probe(), accounts: accounts), .noMatch)
+
+            try tokenFile("claude-fleet-oauth-token.env", "  '\(iconicToken)'  ")
+            let matched = try probe()
+            let result = FleetActive.resolve(matched, accounts: accounts)
+            check("fleet probe: matching hashes across both copy styles produce one name",
+                  matched?.matches == ["iconic"] && result == .resolved(iconic.id), "")
+            verifyUnknown(FleetActive.resolve(matched, accounts: [charm]), .unmappedName)
+
+            let shortName = FleetActive.Probe(present: true, matches: ["i"])
+            let nicknamePriority = Account(email: "other@example.test", nickname: "I", label: "O", refreshToken: "-")
+            check("fleet mapping: case-insensitive nicknames take priority over labels",
+                  FleetActive.resolve(shortName, accounts: [iconic, nicknamePriority]) == .resolved(nicknamePriority.id), "")
+            check("fleet mapping: case-insensitive labels are the fallback",
+                  FleetActive.resolve(shortName, accounts: accounts) == .resolved(iconic.id), "")
+            let duplicate = Account(email: "duplicate@example.test", nickname: "ICONIC", label: "O", refreshToken: "-")
+            if case .unknown = FleetActive.resolve(matched, accounts: [iconic, duplicate]) {
+                check("fleet mapping: a duplicate nickname is unknown", true, "")
+            } else {
+                check("fleet mapping: a duplicate nickname is unknown", false, "")
+            }
+
+            let agree = body(result, mac: iconic.id)
+            check("fleet state: agreement marks one row and clears mismatch",
+                  (agree["fleetResolved"] as? Bool) == true && agree["fleetUnknownReason"] == nil
+                  && (agree["fleetMismatch"] as? Bool) == false
+                  && marked("isFleetActive", in: agree) == ["Iconic"] && marked("isMacLogin", in: agree) == ["Iconic"], "")
+            let disagree = body(result, mac: charm.id)
+            check("fleet state: mismatch marks each account and keeps the guard on the Mac login",
+                  (disagree["fleetMismatch"] as? Bool) == true && (disagree["activeResolved"] as? Bool) == true
+                  && marked("isFleetActive", in: disagree) == ["Iconic"] && marked("isMacLogin", in: disagree) == ["Charm"]
+                  && marked("isActive", in: disagree) == ["Charm"], "")
+            let noMac = body(result, mac: nil)
+            check("fleet state: the fleet can resolve without a Mac login",
+                  (noMac["fleetMismatch"] as? Bool) == false && marked("isFleetActive", in: noMac) == ["Iconic"]
+                  && marked("isMacLogin", in: noMac).isEmpty, "")
+            let encoded = String(decoding: try JSONSerialization.data(withJSONObject: disagree), as: UTF8.self)
+            check("fleet state: fixture tokens, digests, and email addresses stay out of JSON",
+                  excludesSecrets(encoded) && !encoded.contains("@"), "")
+
+            let throughRunner = FleetProbe.run(
+                executable: env, arguments: ["python3", "-"], environment: environment,
+                log: { message in log.withLock { $0.append(message) } }
+            )
+            check("fleet probe: the process runner feeds the real script on stdin",
+                  FleetActive.resolve(throughRunner, accounts: accounts) == .resolved(iconic.id), "")
+
+            try tokenFile("claude-fleet-oauth-token-charm.env", iconicToken)
+            let ambiguous = try probe()
+            check("fleet probe: two distinct matching names are sorted", ambiguous?.matches == ["charm", "iconic"], "")
+            verifyUnknown(FleetActive.resolve(ambiguous, accounts: accounts), .ambiguous)
+
+            try tokenFile("claude-fleet-oauth-token.env", "\"\"")
+            let malformed = try probe()
+            check("fleet probe: a malformed live file produces an error result", malformed == nil, "")
+        } catch {
+            check("fleet probe: run in a temporary directory", false, "")
+        }
+
+        let valid = Data(#"{"present":true,"matches":["iconic"]}"#.utf8)
+        let atLimit = valid + Data(repeating: 32, count: 4096 - valid.count)
+        let oversize = atLimit + Data([32])
+        check("fleet parse: refuse garbage and output beyond 4 KB",
+              FleetActive.parse(Data("garbage".utf8)) == nil
+              && FleetActive.parse(atLimit) != nil && FleetActive.parse(oversize) == nil, "")
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let timedOut = FleetProbe.run(
+            executable: env,
+            arguments: [
+                "python3", "-c",
+                "import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint(sys.argv[1], flush=True)\nprint(sys.argv[2], file=sys.stderr, flush=True)\ntime.sleep(5)",
+                iconicToken, forbidden[2],
+            ],
+            timeout: 0.5,
+            log: { message in log.withLock { $0.append(message) } }
+        )
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let statuses = log.withLock { $0 }
+        verifyUnknown(FleetActive.resolve(timedOut, accounts: accounts), .unreachable)
+        check("fleet probe: hard timeout stops a sleeping command within the bound",
+              timedOut == nil && elapsed < 3 && statuses.contains("fleet probe: timeout"), "")
+        check("fleet probe: diagnostics omit fixture stdout and stderr",
+              !statuses.isEmpty && statuses.allSatisfy(excludesSecrets), "")
     }
 
     // MARK: Follower state

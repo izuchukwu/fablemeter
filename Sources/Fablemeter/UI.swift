@@ -261,7 +261,8 @@ struct AccountRow: View {
     enum Field: Hashable { case label, name }
 
     let row: DisplayRow
-    var isActive = false
+    var isFleetActive = false
+    var isMacLoginMismatch = false
     let history: UsageHistory
     let now: Date
     /// The account's 5-hour budget, when the CLI reports one.
@@ -384,11 +385,16 @@ struct AccountRow: View {
                             .lineLimit(1)
                             .onTapGesture(count: 2) { if !isReadOnly { beginNameEdit() } }
                     }
-                    if isActive {
+                    if isFleetActive {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Fleet account")
+                    } else if isMacLoginMismatch {
                         Circle()
-                            .fill(Color.secondary.opacity(0.55))
-                            .frame(width: 5, height: 5)
-                            .accessibilityLabel("Active account")
+                            .strokeBorder(Color.orange, lineWidth: 1)
+                            .frame(width: 7, height: 7)
+                            .accessibilityLabel("Mac login")
                     }
                     }
                     Spacer(minLength: 6)
@@ -777,16 +783,31 @@ struct PopoverView: View {
 
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let items = state.popoverItems(now: context.date)
+                let rows = items.compactMap { item -> DisplayRow? in
+                    if case .account(let row) = item { return row }
+                    return nil
+                }
+                let fleet = state.fleetRow(in: rows)
+                let mac = fleet == nil ? nil : state.macLoginRow(in: rows)
+                let mismatch = mac?.id != nil && mac?.id != fleet?.id
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.key) { index, item in
                         if index > 0 { Divider() }
                         switch item {
                         case .account(let row):
-                            rowView(row, now: context.date, reorderable: canReorder(items))
+                            rowView(
+                                row, now: context.date, reorderable: canReorder(items),
+                                isFleetActive: fleet?.id == row.id, isMacLoginMismatch: mismatch && mac?.id == row.id
+                            )
                         case .codex:
                             CodexRow(reading: state.codex, stale: state.codexStale, now: context.date, history: state.history)
                                 .reorderable(key: DisplayOrder.codexKey, enabled: canReorder(items), state: state, draggingID: $draggingID)
                         }
+                    }
+                    if let mac, let fleet, mismatch {
+                        fleetStatusLine("Mac: \(mac.nickname) / Fleet box: \(fleet.nickname)", color: .orange)
+                    } else if fleet == nil {
+                        fleetStatusLine("Fleet account unknown", color: .secondary)
                     }
                 }
             }
@@ -820,10 +841,13 @@ struct PopoverView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: DisplayRow, now: Date, reorderable: Bool) -> some View {
+    private func rowView(
+        _ row: DisplayRow, now: Date, reorderable: Bool, isFleetActive: Bool, isMacLoginMismatch: Bool
+    ) -> some View {
         let base = AccountRow(
             row: row,
-            isActive: state.isActiveAccount(row),
+            isFleetActive: isFleetActive,
+            isMacLoginMismatch: isMacLoginMismatch,
             history: state.history,
             now: now,
             budget: state.budget(for: row.label),
@@ -848,6 +872,15 @@ struct PopoverView: View {
             canReconnect: state.canReconnect
         )
         base.reorderable(key: row.orderKey, enabled: reorderable, state: state, draggingID: $draggingID)
+    }
+
+    private func fleetStatusLine(_ message: String, color: Color) -> some View {
+        Text(message)
+            .font(.system(size: 11))
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
     }
 
     /// A transparent hit target behind the rows never sees these clicks — the

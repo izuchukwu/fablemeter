@@ -124,6 +124,8 @@ final class AppState: ObservableObject {
     /// decide whether to start real work, and fixture numbers must never be
     /// what it reads.
     private var localState: LocalStateWriter?
+    private let fleetProbe = FleetProbe()
+    @Published private var fleetReading: FleetActive.Probe?
     private let warner = Warner()
     private var pollTask: Task<Void, Never>?
     private var lastManualRefresh: Date = .distantPast
@@ -170,6 +172,7 @@ final class AppState: ObservableObject {
         // run: no pass may start until the role is settled.
         roleMemory = RoleMemory.load()
         if roleMemory?.stance == .follower { enterFollowerMode(persist: false) }
+        refreshFleet()
         // The loop wakes often but asks each account's own schedule whether it
         // is due, so waking is free — only a due account costs a request.
         pollTask = Task { [weak self] in
@@ -178,6 +181,7 @@ final class AppState: ObservableObject {
             // finding out by 409 that it should not have.
             await self?.settleRoleAtLaunch()
             while !Task.isCancelled {
+                self?.refreshFleet()
                 await self?.refreshCodex()
                 await self?.refreshBudget()
                 await self?.refreshSavedLogins()
@@ -193,8 +197,25 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in await self?.refresh(reason: .opportunistic) }
+            Task { @MainActor in
+                self?.refreshFleet()
+                await self?.refresh(reason: .opportunistic)
+            }
         }
+    }
+
+    private func refreshFleet() {
+        guard !isDemo else { return }
+        applyFleetReading()
+        fleetProbe.refreshIfDue { [weak self] in
+            Task { @MainActor in self?.applyFleetReading() }
+        }
+    }
+
+    private func applyFleetReading() {
+        let reading = fleetProbe.result()
+        if fleetReading != reading { fleetReading = reading }
+        localState?.updateFleet(reading)
     }
 
     private func refreshSavedLogins(force: Bool = false) async {
@@ -391,15 +412,22 @@ final class AppState: ObservableObject {
     /// reading that arrived even when the newest attempt failed, so a 429 dims
     /// the gauge's track rather than emptying it.
     var barCells: [BarCell] {
+        let reading = fleetProbe.result()
         if isFollowingServer, let followed, !followed.accounts.isEmpty {
             let now = Date()
+            let match = FleetActive.resolveRow(reading, rows: followed.accounts.map { ($0.nickname, $0.label) })
+            let fleetID = (try? match.get()).flatMap { index -> String? in
+                let id = followed.accounts[index].rowId
+                return followed.accounts.filter { $0.rowId == id }.count == 1 ? id : nil
+            }
             return orderedFollowedAccounts(followed).map { account in
                 var cell = BarCell.cell(character: account.character, state: followed.state(for: account, now: now), fableFirst: isFableFirst,
                              isCapped: budget(for: account.label)?.capped == true)
-                if let row = followedRows(now: now)?.first(where: { $0.id == "server:\(account.rowId)" }) { cell.isActive = isActiveAccount(row) }
+                cell.isFleetActive = fleetID == account.rowId
                 return cell
             }
         }
+        let fleet = FleetActive.resolve(reading, accounts: accounts)
         return accounts.map { account in
             // Derived from the snapshot on every draw, so an account flips to
             // yellow the moment Fable hits 100% and back the moment its week
@@ -412,7 +440,7 @@ final class AppState: ObservableObject {
                 fableFirst: isFableFirst,
                 isCapped: budget(for: account.label)?.capped == true
             )
-            cell.isActive = ActiveAccount.localMatch(accounts: accounts) == account.id
+            cell.isFleetActive = fleet == .resolved(account.id)
             return cell
         }
     }
@@ -495,7 +523,9 @@ final class AppState: ObservableObject {
         // Same moment, same state, different destination: the web companion
         // hears about the pass over the wire and the fleet on this Mac hears
         // about it on disk.
-        localState?.write(accounts: accounts, states: states, fableFirst: isFableFirst)
+        localState?.write(
+            accounts: accounts, states: states, fableFirst: isFableFirst, fleetProbe: fleetProbe.result()
+        )
     }
 
     private func isDue(_ account: Account, reason: RefreshReason, now: Date) -> Bool {
@@ -716,7 +746,7 @@ final class AppState: ObservableObject {
         guard let snapshot = remote.snapshot else { return }
         localState?.write(
             followingServer: snapshot, activeAccountId: ActiveAccount.signedInAccountId(),
-            fromServer: remote.snapshotIsServers
+            fromServer: remote.snapshotIsServers, fleetProbe: fleetProbe.result()
         )
         let shown = Set(roleMemory?.shownWarnings ?? [])
         // Empty for a snapshot that is not the server's own: another machine's
@@ -771,6 +801,7 @@ final class AppState: ObservableObject {
     /// screen has actually gone stale.
     func refreshIfStale() {
         guard !isDemo else { return }
+        refreshFleet()
         Task { await refreshCodex(); await refreshSavedLogins(); await refresh(reason: .opportunistic) }
     }
 
@@ -1155,6 +1186,24 @@ final class AppState: ObservableObject {
         }
         guard let local = row.local else { return false }
         return ActiveAccount.localMatch(accounts: accounts) == local.id
+    }
+
+    func fleetRow(in rows: [DisplayRow]) -> DisplayRow? {
+        guard case .success(let index) = FleetActive.resolveRow(
+            fleetProbe.result(), rows: rows.map { ($0.nickname, $0.label) }
+        ) else { return nil }
+        let row = rows[index]
+        guard rows.filter({ $0.id == row.id }).count == 1 else { return nil }
+        return row
+    }
+
+    func macLoginRow(in rows: [DisplayRow]) -> DisplayRow? {
+        if rows.first?.local == nil {
+            let matches = rows.filter { isActiveAccount($0) }
+            return matches.count == 1 ? matches[0] : nil
+        }
+        let id = ActiveAccount.match(email: ActiveAccount.signedInEmail(), accounts: accounts)
+        return id.flatMap { id in rows.first { $0.local?.id == id } }
     }
 
     /// The footer's line: whose numbers these are and how old.

@@ -323,8 +323,8 @@ enum WarningReplay {
 extension LocalState {
     /// A follower's local file is the SERVER's snapshot, handed on untouched —
     /// including `updatedAt`, because staleness has to mean "when the server
-    /// last measured", not "when this machine last copied". Only the active
-    /// marker is this machine's own.
+    /// last measured", not "when this machine last copied". The active markers
+    /// are resolved by the follower.
     ///
     /// It is matched on the Anthropic account UUID, never on the label. Labels
     /// are picked per machine, so "C" here and "C" on the server can be two
@@ -338,7 +338,8 @@ extension LocalState {
     /// every row is marked stale and the file says so, so the guard answers
     /// "cannot tell" instead of judging another machine's reading.
     static func body(
-        followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool = true
+        followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool = true,
+        fleetProbe: FleetActive.Probe? = nil
     ) -> [String: Any] {
         var payload = snapshot
         payload.removeValue(forKey: "warnings")
@@ -356,7 +357,7 @@ extension LocalState {
             return row
         }
         payload["activeResolved"] = resolved
-        return payload
+        return markingFleet(in: payload, probe: fleetProbe)
     }
 }
 

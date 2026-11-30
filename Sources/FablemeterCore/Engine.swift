@@ -44,6 +44,7 @@ final class Engine: @unchecked Sendable {
     private let pusher = Pusher()
     private let ledger = WarningLedger()
     private let localState = LocalStateFile()
+    private let fleetProbe = FleetProbe()
     private var fired = Set<String>()
     private var shown: Set<String>
     private let identity = IdentityResolver()
@@ -93,6 +94,8 @@ final class Engine: @unchecked Sendable {
     }
 
     func tick(now: Date) async {
+        fleetProbe.refreshIfDue()
+        localState.updateFleet(fleetProbe.result())
         await refreshRole(now: now)
         if isServer {
             await pollPass()
@@ -219,7 +222,10 @@ final class Engine: @unchecked Sendable {
             warnings: ledger.recent(),
             onNotServer: { flag.withLock { $0 = true } }
         )
-        localState.write(accounts: accounts, states: states, fableFirst: settings.fableFirst)
+        localState.write(
+            accounts: accounts, states: states, fableFirst: settings.fableFirst,
+            activeID: ActiveAccount.localMatch(accounts: accounts), fleetProbe: fleetProbe.result()
+        )
     }
 
     private func fetch(_ account: Account) async {
@@ -263,7 +269,8 @@ final class Engine: @unchecked Sendable {
         guard let remote, let snapshot = remote.snapshot else { return }
         let fromServer = remote.snapshotIsServers
         localState.write(
-            followingServer: snapshot, activeAccountId: ActiveAccount.signedInAccountId(), fromServer: fromServer
+            followingServer: snapshot, activeAccountId: ActiveAccount.signedInAccountId(), fromServer: fromServer,
+            fleetProbe: fleetProbe.result()
         )
         // Said once per change, not every tick: a new server's first push is
         // normally a few minutes away, and the file already says stale.
@@ -287,40 +294,61 @@ final class Engine: @unchecked Sendable {
     }
 }
 
-/// `LocalStateWriter` without the main actor, for the headless engine.
+/// The app and engine each own their writer and serialize calls to it.
 final class LocalStateFile: @unchecked Sendable {
     private var loggedFailure = false
+    private var lastPayload: [String: Any]?
+    private var lastProbe: FleetActive.Probe?
+    private var hasAppliedProbe = false
 
-    func write(accounts: [Account], states: [UUID: AccountState], fableFirst: Bool) {
-        let activeID = ActiveAccount.localMatch(accounts: accounts)
-        write {
-            try LocalState.data(
-                accounts: accounts, states: states, fableFirst: fableFirst, activeID: activeID,
-                accountIds: AccountIdentity.load()
-            )
-        }
+    func write(
+        accounts: [Account], states: [UUID: AccountState], fableFirst: Bool, activeID: UUID?,
+        fleetProbe: FleetActive.Probe?
+    ) {
+        let payload = LocalState.body(
+            accounts: accounts, states: states, fableFirst: fableFirst, activeID: activeID,
+            accountIds: AccountIdentity.load(), fleet: FleetActive.resolve(fleetProbe, accounts: accounts)
+        )
+        write(payload, probe: fleetProbe)
     }
 
-    func write(followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool = true) {
-        write {
-            try JSONSerialization.data(
-                withJSONObject: LocalState.body(
-                    followingServer: snapshot, activeAccountId: activeAccountId, fromServer: fromServer
-                ),
-                options: [.sortedKeys, .prettyPrinted]
-            )
-        }
+    func write(
+        followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool,
+        fleetProbe: FleetActive.Probe?
+    ) {
+        let payload = LocalState.body(
+            followingServer: snapshot, activeAccountId: activeAccountId, fromServer: fromServer,
+            fleetProbe: fleetProbe
+        )
+        write(payload, probe: fleetProbe)
     }
 
-    private func write(_ make: () throws -> Data) {
+    /// Swaps and probe failures can land between usage polls. Keep the usage
+    /// timestamp and guard fields on the last snapshot when updating the markers.
+    func updateFleet(_ probe: FleetActive.Probe?) {
+        guard !hasAppliedProbe || lastProbe != probe else { return }
+        guard let payload = lastPayload ?? Self.readExistingPayload() else { return }
+        write(LocalState.markingFleet(in: payload, probe: probe), probe: probe)
+    }
+
+    private static func readExistingPayload() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: LocalState.file) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private func write(_ payload: [String: Any], probe: FleetActive.Probe?) {
+        lastPayload = payload
         do {
-            let payload = try make()
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])
             try FileManager.default.createDirectory(
                 at: LocalState.directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o755]
             )
-            try AtomicFile.write(payload, to: LocalState.file, mode: 0o644)
+            try AtomicFile.write(data, to: LocalState.file, mode: 0o644)
+            lastProbe = probe
+            hasAppliedProbe = true
         } catch {
+            hasAppliedProbe = false
             if !loggedFailure {
                 loggedFailure = true
                 Log.store.notice("local state: write failed, disabled for this run")

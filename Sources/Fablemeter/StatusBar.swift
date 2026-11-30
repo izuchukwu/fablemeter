@@ -25,7 +25,7 @@ struct BarCell: Equatable {
     /// exactly like a blocked account's: agents treat it as unusable until its
     /// window resets, so the menu bar says the same.
     var isCapped: Bool = false
-    var isActive: Bool = false
+    var isFleetActive: Bool = false
 
     /// The track is drawn hollow rather than painted. Two ways to earn it, and
     /// they are the same statement: there is no live reading behind this gauge.
@@ -310,7 +310,7 @@ enum BarRenderer {
                     // second answer can retire the first. A blocked account has
                     // no limit left to point at, so it takes the plain dimmed
                     // letter whether or not its Fable week is gone.
-                    if cell.isActive {
+                    if cell.isFleetActive {
                         neutral.withAlphaComponent(0.45).setFill()
                         var activeRect = NSRect(
                             x: cellX + (cellWidth - 5) / 2, y: 0.5, width: 5, height: 1

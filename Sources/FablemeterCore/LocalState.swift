@@ -120,7 +120,8 @@ enum LocalState {
         fableFirst: Bool,
         activeID: UUID?,
         now: Date = Date(),
-        accountIds: [UUID: String] = [:]
+        accountIds: [UUID: String] = [:],
+        fleet: FleetResult = .unknown(reason: .unreachable)
     ) -> [String: Any] {
         var payload = PushPayload.body(
             accounts: accounts, states: states, fableFirst: fableFirst, now: now,
@@ -136,7 +137,15 @@ enum LocalState {
         // reader must be able to tell "nobody is logged in" from "the logged-in
         // account is not one of these", and both from a stale file.
         payload["activeResolved"] = activeID != nil
-        return payload
+        let match: Result<Int, FleetUnknownReason>
+        switch fleet {
+        case .resolved(let id):
+            match = rows.firstIndex { ($0["id"] as? String) == id.uuidString }
+                .map { .success($0) } ?? .failure(.unmappedName)
+        case .unknown(let reason):
+            match = .failure(reason)
+        }
+        return markingFleet(in: payload, match: match)
     }
 
     static func data(
@@ -145,72 +154,70 @@ enum LocalState {
         fableFirst: Bool,
         activeID: UUID?,
         now: Date = Date(),
-        accountIds: [UUID: String] = [:]
+        accountIds: [UUID: String] = [:],
+        fleet: FleetResult = .unknown(reason: .unreachable)
     ) throws -> Data {
         try JSONSerialization.data(
             withJSONObject: body(
                 accounts: accounts, states: states, fableFirst: fableFirst,
-                activeID: activeID, now: now, accountIds: accountIds
+                activeID: activeID, now: now, accountIds: accountIds, fleet: fleet
             ),
             options: [.sortedKeys, .prettyPrinted]
         )
     }
+
+    static func markingFleet(in payload: [String: Any], probe: FleetActive.Probe?) -> [String: Any] {
+        let rows = (payload["accounts"] as? [[String: Any]]) ?? []
+        let names = rows.map { (row: [String: Any]) -> (nickname: String, label: String) in
+            (row["nickname"] as? String ?? "", row["label"] as? String ?? "")
+        }
+        return markingFleet(in: payload, match: FleetActive.resolveRow(probe, rows: names))
+    }
+
+    private static func markingFleet(
+        in payload: [String: Any], match: Result<Int, FleetUnknownReason>
+    ) -> [String: Any] {
+        var payload = payload
+        let rows = (payload["accounts"] as? [[String: Any]]) ?? []
+        let fleetIndex: Int?
+        switch match {
+        case .success(let index):
+            fleetIndex = index
+            payload.removeValue(forKey: "fleetUnknownReason")
+        case .failure(let reason):
+            fleetIndex = nil
+            payload["fleetUnknownReason"] = reason.rawValue
+        }
+        let macHits = rows.indices.filter { (rows[$0]["isActive"] as? Bool) == true }
+        let macIndex = (payload["activeResolved"] as? Bool) == true && macHits.count == 1 ? macHits.first : nil
+        payload["accounts"] = rows.enumerated().map { index, original in
+            var row = original
+            row["isMacLogin"] = macIndex == index
+            row["isFleetActive"] = fleetIndex == index
+            return row
+        }
+        payload["fleetResolved"] = fleetIndex != nil
+        payload["fleetMismatch"] = fleetIndex != nil && macIndex != nil && fleetIndex != macIndex
+        return payload
+    }
 }
 
-/// Writes the snapshot at the edge. Same discipline as `Pusher`: nothing past
-/// this line may touch the gauge, the schedule or the screen, and a failure
-/// says its piece once rather than turning a five-minute loop into a log
-/// column.
+/// Preserves the app's email-based guard identity on the local polling path.
 @MainActor
 final class LocalStateWriter {
-    private var loggedFailure = false
+    private let file = LocalStateFile()
 
-    func write(accounts: [Account], states: [UUID: AccountState], fableFirst: Bool) {
-        let activeID = ActiveAccount.match(
-            email: ActiveAccount.signedInEmail(), accounts: accounts
-        )
-        do {
-            let payload = try LocalState.data(
-                accounts: accounts, states: states, fableFirst: fableFirst, activeID: activeID,
-                accountIds: AccountIdentity.load()
-            )
-            try FileManager.default.createDirectory(
-                at: LocalState.directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o755]
-            )
-            // Temp-plus-rename inside the same directory: a reader polling this
-            // file must never catch it half-written, and the fleet's own bus
-            // spent a night learning that lesson the other way round.
-            try AtomicFile.write(payload, to: LocalState.file, mode: 0o644)
-        } catch {
-            if !loggedFailure {
-                loggedFailure = true
-                Log.store.notice("local state: write failed, disabled for this run")
-            }
-        }
+    func write(accounts: [Account], states: [UUID: AccountState], fableFirst: Bool, fleetProbe: FleetActive.Probe?) {
+        let activeID = ActiveAccount.match(email: ActiveAccount.signedInEmail(), accounts: accounts)
+        file.write(accounts: accounts, states: states, fableFirst: fableFirst, activeID: activeID, fleetProbe: fleetProbe)
     }
 
-    /// A follower's write: the server's snapshot, with only the active marker
-    /// resolved here (by account id — see `LocalState.body(followingServer:)`).
-    func write(followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool = true) {
-        do {
-            let payload = try JSONSerialization.data(
-                withJSONObject: LocalState.body(
-                    followingServer: snapshot, activeAccountId: activeAccountId, fromServer: fromServer
-                ),
-                options: [.sortedKeys, .prettyPrinted]
-            )
-            try FileManager.default.createDirectory(
-                at: LocalState.directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o755]
-            )
-            try AtomicFile.write(payload, to: LocalState.file, mode: 0o644)
-        } catch {
-            if !loggedFailure {
-                loggedFailure = true
-                Log.store.notice("local state: write failed, disabled for this run")
-            }
-        }
+    func write(
+        followingServer snapshot: [String: Any], activeAccountId: String?, fromServer: Bool,
+        fleetProbe: FleetActive.Probe?
+    ) {
+        file.write(followingServer: snapshot, activeAccountId: activeAccountId, fromServer: fromServer, fleetProbe: fleetProbe)
     }
+
+    func updateFleet(_ probe: FleetActive.Probe?) { file.updateFleet(probe) }
 }

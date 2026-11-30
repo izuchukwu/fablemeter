@@ -1,6 +1,43 @@
 import Foundation
 
 extension CoreChecks {
+    static func followerFleetState(_ check: Check) {
+        let personal = UUID()
+        let iconic = UUID()
+        let personalAccountId = UUID().uuidString
+        let iconicAccountId = UUID().uuidString
+        let snapshot: [String: Any] = [
+            "accounts": [
+                ["id": personal.uuidString, "label": "P", "nickname": "Personal", "accountId": personalAccountId],
+                ["id": iconic.uuidString, "label": "I", "nickname": "Iconic", "accountId": iconicAccountId],
+            ],
+        ]
+        let probe = FleetActive.Probe(present: true, matches: ["iconic"])
+
+        func marked(_ key: String, in body: [String: Any]) -> [String] {
+            ((body["accounts"] as? [[String: Any]]) ?? []).filter { ($0[key] as? Bool) == true }
+                .compactMap { $0["nickname"] as? String }
+        }
+
+        let agree = LocalState.body(followingServer: snapshot, activeAccountId: iconicAccountId, fleetProbe: probe)
+        check("follower fleet: both identities agree on the Iconic row",
+              (agree["fleetResolved"] as? Bool) == true && (agree["fleetMismatch"] as? Bool) == false
+              && agree["fleetUnknownReason"] == nil
+              && marked("isFleetActive", in: agree) == ["Iconic"] && marked("isMacLogin", in: agree) == ["Iconic"], "")
+
+        let disagree = LocalState.body(followingServer: snapshot, activeAccountId: personalAccountId, fleetProbe: probe)
+        check("follower fleet: a mismatch marks both rows and preserves the guard identity",
+              (disagree["fleetResolved"] as? Bool) == true && (disagree["fleetMismatch"] as? Bool) == true
+              && marked("isFleetActive", in: disagree) == ["Iconic"] && marked("isMacLogin", in: disagree) == ["Personal"]
+              && (disagree["activeResolved"] as? Bool) == true && marked("isActive", in: disagree) == ["Personal"], "")
+
+        let unreachable = LocalState.body(followingServer: disagree, activeAccountId: personalAccountId)
+        check("follower fleet: an unreachable probe clears inherited fleet markers and mismatch",
+              (unreachable["fleetResolved"] as? Bool) == false && (unreachable["fleetMismatch"] as? Bool) == false
+              && (unreachable["fleetUnknownReason"] as? String) == "unreachable"
+              && marked("isFleetActive", in: unreachable).isEmpty && marked("isMacLogin", in: unreachable) == ["Personal"], "")
+    }
+
     // MARK: Drawing the server's numbers
 
     static func followerDrawing(_ check: Check) {
